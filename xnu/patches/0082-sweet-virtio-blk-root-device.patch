@@ -1,0 +1,843 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,7 +110,8 @@
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/sweet_virtio_blk.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -783,6 +783,24 @@
+ 		goto iofrootx;
+ 	}
+ #endif
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++//
++//	SWEET: root on a virtio-blk disk under QEMU virt (bsd/dev/sweet_virtio_blk.c)
++//
++	if (strcmp(rdBootVar, "vblkroot0") == 0) {
++		extern int sweet_virtio_blk_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int vblk_error = sweet_virtio_blk_rootdev(root);
++		if (vblk_error) {
++			panic("IOFindBSDRoot: SWEET virtio-blk root %s unavailable: %d", rdBootVar, vblk_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
+ 
+ //
+ //	Now check if we are trying to root on a memory device
+diff --git a/bsd/dev/sweet_virtio_blk.c b/bsd/dev/sweet_virtio_blk.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_virtio_blk.c
+@@ -0,0 +1,798 @@
++/*
++ * SWEET virtio-blk root device (QEMU virt, polled, read-write).
++ *
++ * QEMU's virt machine pre-creates 32 virtio-mmio transports at
++ * 0x0a000000..0x0a003e00 (0x200 each) and hands them out from the TOP:
++ * host-verified with QEMU 8.2.2 (info qtree) that the first and only
++ * virtio-blk-device lands on bus.31 at 0x0a003e00, not at 0x0a000000,
++ * and there is no address property on virtio-blk-device to pin it.
++ * So the ADT node /sweet-virtio-blk describes the whole transport
++ * window (reg = <0x0a000000 0x4000>) and this driver scans every slot
++ * for MagicValue 0x74726976 with DeviceID 2 (block). Boot-arg
++ * vblkslot=N restricts the scan to slot N if several disks are attached.
++ *
++ * Both transports are supported: modern (Version 2, split rings via
++ * QueueDesc/Driver/Device{Low,High} + QueueReady, VIRTIO_F_VERSION_1
++ * negotiated) and legacy (Version 1, GuestPageSize/QueueAlign/QueuePFN
++ * single allocation). QEMU virt defaults its transports to
++ * force-legacy=true, so legacy is the path taken unless the launcher
++ * passes -global virtio-mmio.force-legacy=false; the Marshall app does
++ * pass that, but the driver must not depend on it.
++ *
++ * One queue, one request at a time, polled completion (no IRQ: the
++ * GIC SPI is never enabled, InterruptStatus is acked while polling).
++ * Requests are header+data+status descriptor chains through a 1 MiB
++ * bounce buffer in one physically contiguous DMA allocation, mirroring
++ * bsd/dev/sweet_ufs.c. Read (type 0), write (type 1) and flush
++ * (type 4, when VIRTIO_BLK_F_FLUSH is offered) are implemented, so a
++ * journaled HFS+ root can mount read-write. Capacity comes from the
++ * config space (512-byte sectors). Root on it with rd=vblkroot0;
++ * the disk appears as vblkroot0/rvblkroot0.
++ *
++ * This driver adds a block device only. It does not add APFS: the
++ * sweet kernel still registers HFS only, so the root image on this
++ * disk must be HFS+ (mkiosroot), an APFS image still fails errno 19.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/* virtio-mmio register offsets (virtio 1.x spec, section 4.2.2) */
++#define REG_MAGIC		0x000	/* 0x74726976 */
++#define REG_VERSION		0x004	/* 1 = legacy, 2 = modern */
++#define REG_DEVICE_ID		0x008	/* 2 = block, 0 = empty slot */
++#define REG_VENDOR_ID		0x00c
++#define REG_DEVICE_FEATURES	0x010
++#define REG_DEVICE_FEATURES_SEL	0x014
++#define REG_DRIVER_FEATURES	0x020
++#define REG_DRIVER_FEATURES_SEL	0x024
++#define REG_GUEST_PAGE_SIZE	0x028	/* legacy only */
++#define REG_QUEUE_SEL		0x030
++#define REG_QUEUE_NUM_MAX	0x034
++#define REG_QUEUE_NUM		0x038
++#define REG_QUEUE_ALIGN		0x03c	/* legacy only */
++#define REG_QUEUE_PFN		0x040	/* legacy only */
++#define REG_QUEUE_READY		0x044	/* modern only */
++#define REG_QUEUE_NOTIFY	0x050
++#define REG_INTERRUPT_STATUS	0x060
++#define REG_INTERRUPT_ACK	0x064
++#define REG_STATUS		0x070
++#define REG_QUEUE_DESC_LOW	0x080	/* modern only */
++#define REG_QUEUE_DESC_HIGH	0x084
++#define REG_QUEUE_DRIVER_LOW	0x090	/* avail ring, modern only */
++#define REG_QUEUE_DRIVER_HIGH	0x094
++#define REG_QUEUE_DEVICE_LOW	0x0a0	/* used ring, modern only */
++#define REG_QUEUE_DEVICE_HIGH	0x0a4
++#define REG_CONFIG		0x100	/* device config space */
++
++#define VIRTIO_MAGIC		0x74726976u
++#define VIRTIO_ID_BLOCK		2u
++#define SLOT_SIZE		0x200u
++#define SLOT_MAX		32u
++
++/* Status bits */
++#define ST_ACKNOWLEDGE		1u
++#define ST_DRIVER		2u
++#define ST_DRIVER_OK		4u
++#define ST_FEATURES_OK		8u
++#define ST_FAILED		128u
++
++/* Feature bits (device-specific, features word 0) */
++#define BLK_F_SIZE_MAX		(1u << 1)
++#define BLK_F_SEG_MAX		(1u << 2)
++#define BLK_F_GEOMETRY		(1u << 4)
++#define BLK_F_RO		(1u << 5)
++#define BLK_F_BLK_SIZE		(1u << 6)
++#define BLK_F_FLUSH		(1u << 9)
++#define BLK_F_TOPOLOGY		(1u << 10)
++#define BLK_F_CONFIG_WCE	(1u << 11)
++/* Transport feature 32 = bit 0 of features word 1 (modern only) */
++#define F_VERSION_1_WORD1	(1u << 0)
++
++/* virtio-blk request types */
++#define BLK_T_IN		0u	/* read */
++#define BLK_T_OUT		1u	/* write */
++#define BLK_T_FLUSH		4u
++#define BLK_S_OK		0u
++
++/* Descriptor flags */
++#define DESC_F_NEXT		1u
++#define DESC_F_WRITE		2u	/* device writes this buffer */
++
++#define SECTOR_SIZE		512u
++#define BOUNCE_SIZE		(1u << 20)
++#define QUEUE_MAX		64u	/* descriptors; one request uses 3 */
++#define LEGACY_PAGE_SIZE	4096u	/* GuestPageSize we program */
++#define LEGACY_ALIGN		4096u	/* QueueAlign we program */
++#define CMD_TIMEOUT_NS		(5ull * NSEC_PER_SEC)
++
++struct vring_desc {
++	uint64_t addr;
++	uint32_t len;
++	uint16_t flags;
++	uint16_t next;
++};
++
++struct vring_avail {
++	uint16_t flags;
++	uint16_t idx;
++	uint16_t ring[QUEUE_MAX];
++	uint16_t used_event;
++};
++
++struct vring_used_elem {
++	uint32_t id;
++	uint32_t len;
++};
++
++struct vring_used {
++	uint16_t flags;
++	uint16_t idx;
++	struct vring_used_elem ring[QUEUE_MAX];
++	uint16_t avail_event;
++};
++
++struct virtio_blk_req {
++	uint32_t type;
++	uint32_t reserved;
++	uint64_t sector;
++};
++
++/*
++ * Layout of the contiguous DMA allocation. The descriptor table is at
++ * offset 0 and the avail ring immediately after it (avail_off =
++ * qnum * 16), which is exactly the legacy single-allocation layout;
++ * the used ring sits at the next QueueAlign (4096) boundary. The same
++ * addresses are programmed individually on the modern transport, so
++ * one layout serves both.
++ */
++#define DMA_DESC		0x0000
++#define DMA_USED		0x1000
++#define DMA_HDR			0x2000	/* request header, own cache line */
++#define DMA_STATUS		0x2040	/* status byte, own cache line */
++#define DMA_BOUNCE		0x4000
++#define DMA_SIZE		(DMA_BOUNCE + BOUNCE_SIZE)
++
++static struct {
++	vm_offset_t window;		/* mapped transport window */
++	vm_offset_t regs;		/* this device's slot */
++	uint64_t slot_pa;
++	uint32_t slot;
++	uint32_t version;		/* transport version, 1 or 2 */
++	vm_offset_t dma;		/* kernel VA of the DMA allocation */
++	uint64_t dma_pa;
++	uint32_t qnum;			/* queue size (power of two) */
++	uint32_t avail_off;		/* avail ring offset in DMA */
++	uint16_t avail_idx;		/* next avail index to publish */
++	uint16_t used_idx;		/* last used index consumed */
++	uint64_t capacity;		/* in 512-byte sectors */
++	uint32_t physblk;		/* blk_size config, or 512 */
++	uint32_t secsize;		/* logical sector size for BSD layer */
++	bool writable;			/* BLK_F_RO not offered */
++	bool flush;			/* BLK_F_FLUSH negotiated */
++	int bmajor, cmajor;
++	dev_t bdev;
++	bool ready;
++} vb;
++
++static LCK_GRP_DECLARE(sweet_vblk_grp, "sweet_virtio_blk");
++static LCK_MTX_DECLARE(sweet_vblk_lock, &sweet_vblk_grp);
++
++static inline uint32_t
++vb_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(vb.regs + off);
++}
++
++static inline void
++vb_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(vb.regs + off) = v;
++}
++
++static void
++dma_sync(uint32_t off, uint32_t len)
++{
++	flush_dcache64((addr64_t)(vb.dma_pa + off), len, TRUE);
++}
++
++static struct vring_desc *
++desc_table(void)
++{
++	return (struct vring_desc *)(vb.dma + DMA_DESC);
++}
++
++static struct vring_avail *
++avail_ring(void)
++{
++	return (struct vring_avail *)(vb.dma + vb.avail_off);
++}
++
++static struct vring_used *
++used_ring(void)
++{
++	return (struct vring_used *)(vb.dma + DMA_USED);
++}
++
++/*
++ * One virtio-blk request, data (if any) to/from the bounce buffer.
++ * Caller holds sweet_vblk_lock. Returns 0 or an errno.
++ */
++static int
++vblk_request(uint32_t type, uint64_t sector, uint32_t len)
++{
++	struct vring_desc *desc = desc_table();
++	struct vring_avail *avail = avail_ring();
++	struct vring_used *used = used_ring();
++	struct virtio_blk_req *hdr =
++	    (struct virtio_blk_req *)(vb.dma + DMA_HDR);
++	volatile uint8_t *status = (volatile uint8_t *)(vb.dma + DMA_STATUS);
++	unsigned ndesc = 0;
++
++	assert(len <= BOUNCE_SIZE);
++	assert((len % SECTOR_SIZE) == 0 || type == BLK_T_FLUSH);
++
++	hdr->type = type;
++	hdr->reserved = 0;
++	hdr->sector = sector;
++	*status = 0xff;			/* device overwrites with BLK_S_* */
++
++	desc[ndesc].addr = vb.dma_pa + DMA_HDR;
++	desc[ndesc].len = sizeof(*hdr);
++	desc[ndesc].flags = DESC_F_NEXT;
++	desc[ndesc].next = ndesc + 1;
++	ndesc++;
++	if (len) {
++		desc[ndesc].addr = vb.dma_pa + DMA_BOUNCE;
++		desc[ndesc].len = len;
++		/* Read: device writes the bounce buffer. Write: it reads. */
++		desc[ndesc].flags = DESC_F_NEXT |
++		    (type == BLK_T_IN ? DESC_F_WRITE : 0);
++		desc[ndesc].next = ndesc + 1;
++		ndesc++;
++	}
++	desc[ndesc].addr = vb.dma_pa + DMA_STATUS;
++	desc[ndesc].len = 1;
++	desc[ndesc].flags = DESC_F_WRITE;
++	desc[ndesc].next = 0;
++	ndesc++;
++
++	dma_sync(DMA_DESC, ndesc * sizeof(struct vring_desc));
++	dma_sync(DMA_HDR, sizeof(*hdr));
++	dma_sync(DMA_STATUS, 1);
++	if (len && type == BLK_T_OUT) {
++		dma_sync(DMA_BOUNCE, len);
++	}
++	__builtin_arm_dsb(0xf);
++
++	/* Publish descriptor chain head 0 in the avail ring. */
++	avail->ring[vb.avail_idx % vb.qnum] = 0;
++	__builtin_arm_dsb(0xf);
++	vb.avail_idx++;
++	avail->idx = vb.avail_idx;
++	dma_sync(vb.avail_off, sizeof(uint16_t) * (2 + vb.qnum));
++	__builtin_arm_dsb(0xf);
++	vb_wr(REG_QUEUE_NOTIFY, 0);
++
++	uint64_t deadline;
++	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	while (((volatile struct vring_used *)used)->idx == vb.used_idx) {
++		if (mach_absolute_time() > deadline) {
++			printf("SWEET VBLK: request type %u sector 0x%llx timed out\n",
++			    type, (unsigned long long)sector);
++			return ETIMEDOUT;
++		}
++		delay(1);
++	}
++	__builtin_arm_dsb(0xf);
++	vb_wr(REG_INTERRUPT_ACK, vb_rd(REG_INTERRUPT_STATUS));
++
++	dma_sync(DMA_USED, sizeof(uint16_t) * 2 +
++	    vb.qnum * sizeof(struct vring_used_elem));
++	dma_sync(DMA_STATUS, 1);
++	if (len && type == BLK_T_IN) {
++		dma_sync(DMA_BOUNCE, len);
++	}
++
++	uint32_t id = used->ring[vb.used_idx % vb.qnum].id;
++	vb.used_idx++;
++	if (id != 0 || *status != BLK_S_OK) {
++		printf("SWEET VBLK: request type %u sector 0x%llx failed: used id %u status %u\n",
++		    type, (unsigned long long)sector, id, *status);
++		return EIO;
++	}
++	return 0;
++}
++
++/* Sector-aligned transfer of len bytes at byte offset off, via bounce. */
++static int
++vblk_transfer(bool rd, uint64_t off, uint32_t len)
++{
++	assert((off % SECTOR_SIZE) == 0 && (len % SECTOR_SIZE) == 0);
++	if (off / SECTOR_SIZE + len / SECTOR_SIZE > vb.capacity) {
++		return EINVAL;
++	}
++	return vblk_request(rd ? BLK_T_IN : BLK_T_OUT, off / SECTOR_SIZE, len);
++}
++
++static int
++vblk_flush(void)
++{
++	if (!vb.flush) {
++		/*
++		 * No FLUSH feature: writes already reached the QEMU host
++		 * file backend, so guest-side ordering is intact; only
++		 * host crash durability is unproven. Report success so a
++		 * journaled HFS+ root is not failed by the sync itself.
++		 */
++		return 0;
++	}
++	return vblk_request(BLK_T_FLUSH, 0, 0);
++}
++
++static int
++sweet_vblk_open(__unused dev_t dev, int flags, __unused int devtype,
++    __unused struct proc *p)
++{
++	if (!vb.ready) {
++		return ENXIO;
++	}
++	return ((flags & FWRITE) && !vb.writable) ? EROFS : 0;
++}
++
++static int
++sweet_vblk_close(__unused dev_t dev, __unused int flags,
++    __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++sweet_vblk_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	bool rd = (buf_flags(bp) & B_READ) != 0;
++	uint64_t off = (uint64_t)buf_blkno(bp) * vb.secsize;
++	uint32_t count = buf_count(bp);
++	uint64_t disk_bytes = vb.capacity * SECTOR_SIZE;
++
++	buf_setresid(bp, count);
++	if (!rd && !vb.writable) {
++		error = EROFS;
++		goto done;
++	}
++	if (off > disk_bytes || count > disk_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++
++	lck_mtx_lock(&sweet_vblk_lock);
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint64_t aoff = pos & ~(uint64_t)(SECTOR_SIZE - 1);
++		uint32_t skip = (uint32_t)(pos - aoff);
++		/* Leave room to expand both ends to whole sectors. */
++		uint32_t want = MIN(count - done, BOUNCE_SIZE - 2 * SECTOR_SIZE);
++		uint32_t alen = (skip + want + SECTOR_SIZE - 1) &
++		    ~(SECTOR_SIZE - 1);
++		void *bounce = (void *)(vb.dma + DMA_BOUNCE);
++		if (rd) {
++			error = vblk_transfer(true, aoff, alen);
++			if (!error) {
++				memcpy(vaddr + done,
++				    (const char *)bounce + skip, want);
++			}
++		} else {
++			/* Partial sectors at either end: read, merge, write. */
++			if (skip || alen != skip + want) {
++				error = vblk_transfer(true, aoff, alen);
++			}
++			if (!error) {
++				memcpy((char *)bounce + skip, vaddr + done, want);
++				error = vblk_transfer(false, aoff, alen);
++			}
++		}
++		if (error) {
++			break;
++		}
++		done += want;
++		buf_setresid(bp, count - done);
++	}
++	lck_mtx_unlock(&sweet_vblk_lock);
++	buf_unmap(bp);
++
++done:
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++sweet_vblk_ioctl(__unused dev_t dev, u_long cmd, caddr_t data,
++    __unused int flag, __unused struct proc *p, int is_char)
++{
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*f = vb.secsize;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		if (is_char) {
++			return ENODEV;
++		}
++		if (*f < DEV_BSIZE || *f > 4096 || (*f & (*f - 1))) {
++			return EINVAL;
++		}
++		vb.secsize = *f;
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = vb.physblk;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = vb.capacity * SECTOR_SIZE / vb.secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = vb.writable ? 1 : 0;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE: {
++		if (!vb.writable) {
++			return 0;
++		}
++		lck_mtx_lock(&sweet_vblk_lock);
++		int error = vblk_flush();
++		lck_mtx_unlock(&sweet_vblk_lock);
++		return error;
++	}
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = BOUNCE_SIZE / vb.secsize;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = vb.writable ? BOUNCE_SIZE / vb.secsize : 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++sweet_vblk_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag,
++    struct proc *p)
++{
++	return sweet_vblk_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++sweet_vblk_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag,
++    struct proc *p)
++{
++	return sweet_vblk_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++sweet_vblk_psize(__unused dev_t dev)
++{
++	return vb.ready ?
++	    (int)MIN(vb.capacity * SECTOR_SIZE / vb.secsize, INT_MAX) : -1;
++}
++
++static int
++sweet_vblk_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(sweet_vblk_strategy, NULL, dev, B_READ, minphys, uio,
++	    (int)vb.secsize);
++}
++
++static int
++sweet_vblk_write(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	if (!vb.writable) {
++		return EROFS;
++	}
++	return physio(sweet_vblk_strategy, NULL, dev, B_WRITE, minphys, uio,
++	    (int)vb.secsize);
++}
++
++static const struct bdevsw sweet_vblk_bdevsw = {
++	.d_open     = sweet_vblk_open,
++	.d_close    = sweet_vblk_close,
++	.d_strategy = sweet_vblk_strategy,
++	.d_ioctl    = sweet_vblk_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = sweet_vblk_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw sweet_vblk_cdevsw = {
++	.d_open       = sweet_vblk_open,
++	.d_close      = sweet_vblk_close,
++	.d_read       = sweet_vblk_read,
++	.d_write      = sweet_vblk_write,
++	.d_ioctl      = sweet_vblk_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++/*
++ * Reset and initialise the device in vb.regs. Caller holds the lock.
++ * Follows the virtio 1.x device initialisation sequence for the
++ * transport version found in the slot.
++ */
++static int
++vblk_init_device(void)
++{
++	bool modern = (vb.version == 2);
++
++	/* Reset: writing 0 to Status, then it must read back 0. */
++	vb_wr(REG_STATUS, 0);
++	uint64_t deadline;
++	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	while (vb_rd(REG_STATUS) != 0) {
++		if (mach_absolute_time() > deadline) {
++			printf("SWEET VBLK: slot %u did not reset\n", vb.slot);
++			return ETIMEDOUT;
++		}
++		delay(1);
++	}
++
++	vb_wr(REG_STATUS, ST_ACKNOWLEDGE);
++	vb_wr(REG_STATUS, ST_ACKNOWLEDGE | ST_DRIVER);
++
++	if (!modern) {
++		vb_wr(REG_GUEST_PAGE_SIZE, LEGACY_PAGE_SIZE);
++	}
++
++	/* Feature negotiation: accept only what this driver implements. */
++	vb_wr(REG_DEVICE_FEATURES_SEL, 0);
++	uint32_t offered0 = vb_rd(REG_DEVICE_FEATURES);
++	uint32_t accept0 = offered0 &
++	    (BLK_F_RO | BLK_F_BLK_SIZE | BLK_F_FLUSH);
++	vb.writable = !(offered0 & BLK_F_RO);
++	vb.flush = (accept0 & BLK_F_FLUSH) != 0;
++	vb_wr(REG_DRIVER_FEATURES_SEL, 0);
++	vb_wr(REG_DRIVER_FEATURES, accept0);
++
++	if (modern) {
++		vb_wr(REG_DEVICE_FEATURES_SEL, 1);
++		uint32_t offered1 = vb_rd(REG_DEVICE_FEATURES);
++		if (!(offered1 & F_VERSION_1_WORD1)) {
++			printf("SWEET VBLK: modern transport without VERSION_1\n");
++			vb_wr(REG_STATUS, ST_FAILED);
++			return ENXIO;
++		}
++		vb_wr(REG_DRIVER_FEATURES_SEL, 1);
++		vb_wr(REG_DRIVER_FEATURES, F_VERSION_1_WORD1);
++		vb_wr(REG_STATUS, ST_ACKNOWLEDGE | ST_DRIVER | ST_FEATURES_OK);
++		if (!(vb_rd(REG_STATUS) & ST_FEATURES_OK)) {
++			printf("SWEET VBLK: device rejected features\n");
++			vb_wr(REG_STATUS, ST_FAILED);
++			return ENXIO;
++		}
++	}
++
++	/* Config space: capacity in 512-byte sectors (32-bit MMIO reads). */
++	vb.capacity = (uint64_t)vb_rd(REG_CONFIG) |
++	    ((uint64_t)vb_rd(REG_CONFIG + 4) << 32);
++	if (vb.capacity == 0) {
++		printf("SWEET VBLK: slot %u reports zero capacity\n", vb.slot);
++		vb_wr(REG_STATUS, ST_FAILED);
++		return ENXIO;
++	}
++	vb.physblk = SECTOR_SIZE;
++	if (accept0 & BLK_F_BLK_SIZE) {
++		uint32_t blk_size = vb_rd(REG_CONFIG + 0x14);
++		if (blk_size >= SECTOR_SIZE && blk_size <= 4096 &&
++		    (blk_size & (blk_size - 1)) == 0) {
++			vb.physblk = blk_size;
++		}
++	}
++
++	/* Queue 0 setup. */
++	vb_wr(REG_QUEUE_SEL, 0);
++	uint32_t num_max = vb_rd(REG_QUEUE_NUM_MAX);
++	if (num_max < 4) {
++		printf("SWEET VBLK: queue 0 max %u too small\n", num_max);
++		vb_wr(REG_STATUS, ST_FAILED);
++		return ENXIO;
++	}
++	uint32_t qnum = MIN(num_max, QUEUE_MAX);
++	while (qnum & (qnum - 1)) {	/* queue size is a power of two */
++		qnum--;
++	}
++	vb.qnum = qnum;
++	vb.avail_off = DMA_DESC + qnum * sizeof(struct vring_desc);
++	vb.avail_idx = 0;
++	vb.used_idx = 0;
++	bzero((void *)(vb.dma + DMA_DESC),
++	    DMA_BOUNCE - DMA_DESC);	/* desc + avail + used + hdr/status */
++	avail_ring()->flags = 1;	/* VIRTIO_RING_F_NO_INTERRUPT: polled */
++	vb_wr(REG_QUEUE_NUM, qnum);
++
++	if (modern) {
++		uint64_t desc_pa = vb.dma_pa + DMA_DESC;
++		uint64_t avail_pa = vb.dma_pa + vb.avail_off;
++		uint64_t used_pa = vb.dma_pa + DMA_USED;
++		vb_wr(REG_QUEUE_DESC_LOW, (uint32_t)desc_pa);
++		vb_wr(REG_QUEUE_DESC_HIGH, (uint32_t)(desc_pa >> 32));
++		vb_wr(REG_QUEUE_DRIVER_LOW, (uint32_t)avail_pa);
++		vb_wr(REG_QUEUE_DRIVER_HIGH, (uint32_t)(avail_pa >> 32));
++		vb_wr(REG_QUEUE_DEVICE_LOW, (uint32_t)used_pa);
++		vb_wr(REG_QUEUE_DEVICE_HIGH, (uint32_t)(used_pa >> 32));
++		vb_wr(REG_QUEUE_READY, 1);
++		if (vb_rd(REG_QUEUE_READY) != 1) {
++			printf("SWEET VBLK: queue 0 did not become ready\n");
++			vb_wr(REG_STATUS, ST_FAILED);
++			return ENXIO;
++		}
++	} else {
++		vb_wr(REG_QUEUE_ALIGN, LEGACY_ALIGN);
++		/* PFN of the single allocation: desc, avail, used inside. */
++		vb_wr(REG_QUEUE_PFN,
++		    (uint32_t)(vb.dma_pa / LEGACY_PAGE_SIZE));
++		if (vb_rd(REG_QUEUE_PFN) !=
++		    (uint32_t)(vb.dma_pa / LEGACY_PAGE_SIZE)) {
++			printf("SWEET VBLK: legacy queue PFN not taken\n");
++			vb_wr(REG_STATUS, ST_FAILED);
++			return ENXIO;
++		}
++	}
++
++	dma_sync(DMA_DESC, DMA_BOUNCE - DMA_DESC);
++	__builtin_arm_dsb(0xf);
++	vb_wr(REG_INTERRUPT_ACK, vb_rd(REG_INTERRUPT_STATUS));
++	vb_wr(REG_STATUS, ST_ACKNOWLEDGE | ST_DRIVER |
++	    (modern ? ST_FEATURES_OK : 0) | ST_DRIVER_OK);
++	return 0;
++}
++
++static int
++sweet_vblk_init(void)
++{
++	DTEntry node;
++	uintptr_t const *reg = NULL;
++	unsigned int size = 0;
++	uint32_t want_slot = SLOT_MAX;	/* SLOT_MAX = scan all */
++	int error;
++
++	if (SecureDTLookupEntry(NULL, "/sweet-virtio-blk", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
++	    size < 2 * sizeof(uintptr_t) || reg[1] < SLOT_SIZE) {
++		printf("SWEET VBLK: no /sweet-virtio-blk node in the device tree\n");
++		return ENXIO;
++	}
++	PE_parse_boot_argn("vblkslot", &want_slot, sizeof(want_slot));
++
++	vb.window = ml_io_map(reg[0], reg[1]);
++	uint32_t slots = (uint32_t)MIN(reg[1] / SLOT_SIZE, SLOT_MAX);
++	bool found = false;
++	for (uint32_t slot = 0; slot < slots; slot++) {
++		if (want_slot < SLOT_MAX && slot != want_slot) {
++			continue;
++		}
++		vm_offset_t regs = vb.window + slot * SLOT_SIZE;
++		uint32_t magic = *(volatile uint32_t *)(regs + REG_MAGIC);
++		uint32_t version = *(volatile uint32_t *)(regs + REG_VERSION);
++		uint32_t id = *(volatile uint32_t *)(regs + REG_DEVICE_ID);
++		if (magic != VIRTIO_MAGIC || id != VIRTIO_ID_BLOCK) {
++			continue;
++		}
++		if (version != 1 && version != 2) {
++			printf("SWEET VBLK: slot %u unsupported transport version %u\n",
++			    slot, version);
++			continue;
++		}
++		vb.regs = regs;
++		vb.slot = slot;
++		vb.slot_pa = reg[0] + slot * SLOT_SIZE;
++		vb.version = version;
++		found = true;
++		break;
++	}
++	if (!found) {
++		printf("SWEET VBLK: no virtio-blk device in %u slots at 0x%llx\n",
++		    slots, (unsigned long long)reg[0]);
++		return ENXIO;
++	}
++
++	if (kmem_alloc_contig(kernel_map, &vb.dma, DMA_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("SWEET VBLK: no contiguous DMA memory\n");
++		return ENOMEM;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)vb.dma);
++	if (!pn) {
++		return ENOMEM;
++	}
++	vb.dma_pa = ptoa_64(pn);
++	vb.secsize = DEV_BSIZE;
++
++	lck_mtx_lock(&sweet_vblk_lock);
++	error = vblk_init_device();
++	lck_mtx_unlock(&sweet_vblk_lock);
++	if (error) {
++		return error;
++	}
++
++	vb.bmajor = bdevsw_add(-1, &sweet_vblk_bdevsw);
++	if (vb.bmajor < 0) {
++		return ENXIO;
++	}
++	vb.cmajor = cdevsw_add_with_bdev(-1, &sweet_vblk_cdevsw, vb.bmajor);
++	if (vb.cmajor < 0) {
++		return ENXIO;
++	}
++	vb.bdev = makedev(vb.bmajor, 0);
++	devfs_make_node(vb.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640,
++	    "vblkroot0");
++	devfs_make_node(makedev(vb.cmajor, 0), DEVFS_CHAR, UID_ROOT,
++	    GID_OPERATOR, 0640, "rvblkroot0");
++	vb.ready = true;
++	printf("SWEET VBLK: slot %u at 0x%llx, transport v%u, %llu MiB, %s, flush %s\n",
++	    vb.slot, (unsigned long long)vb.slot_pa, vb.version,
++	    (unsigned long long)(vb.capacity * SECTOR_SIZE >> 20),
++	    vb.writable ? "read-write" : "read-only",
++	    vb.flush ? "yes" : "no");
++	return 0;
++}
++
++/* Root device for rd=vblkroot0 (IOFindBSDRoot). */
++int sweet_virtio_blk_rootdev(dev_t *dev);
++
++int
++sweet_virtio_blk_rootdev(dev_t *dev)
++{
++	if (!vb.ready) {
++		int error = sweet_vblk_init();
++		if (error) {
++			return error;
++		}
++	}
++	*dev = vb.bdev;
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

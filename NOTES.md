@@ -2,6 +2,25 @@
 
 ## Agent handoff / active work (2026-10-15, latest)
 
+### >>> MARSHALL QEMU FORK 2026-12-27: patch 0082 virtio-blk root (written, NOT CI-built) <<<
+- `xnu/patches/0082-sweet-virtio-blk-root-device.patch`: `bsd/dev/sweet_virtio_blk.c`
+  (798 lines, mirrors 0028 UFS structure), `rd=vblkroot0` hook in IOKitBSDInit.cpp,
+  `bsd/conf/files` entry, devfs vblkroot0/rvblkroot0, DKIOC ioctls incl.
+  DKIOCISWRITABLE + DKIOCSYNCHRONIZE/CACHE -> virtio FLUSH. Polled single queue,
+  read/write/flush, capacity from config, 512B sectors, 1MiB bounce DMA.
+- Transports: BOTH modern v2 (VERSION_1, QueueDesc/Driver/Device, QueueReady)
+  and legacy v1 (GuestPageSize/QueueAlign/QueuePFN). QEMU virt defaults
+  force-legacy=true; Marshall app passes `-global virtio-mmio.force-legacy=false`.
+- Slot finding (host QEMU 8.2.2 qtree): first virtio-blk-device lands slot 31
+  at 0x0a003e00, NOT 0x0a000000; no addr property to pin. ADT node
+  `/sweet-virtio-blk` reg=<0x0a000000 0x4000> (mkadt.py --qemu) and driver
+  scans all 32 slots for magic 0x74726976 + DeviceID 2 (`vblkslot=N` overrides).
+- Host-verified only: gcc/clang-aarch64 syntax with stub headers + fake-device
+  test PASS both transports (../v28/hosttest/). Real compile = macOS CI
+  darwin-xnu-build, pending Marshall gh device-code approval. Bundled kernel
+  unchanged (md0 PID1, Home NOT booted). APFS still errno 19: root image on
+  this disk must be HFS+.
+
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
 
 **STATE at end of 2026-10-18 (evening):**
