@@ -2,6 +2,18 @@
 
 ## Agent handoff / active work (2026-10-15, latest)
 
+### >>> MARSHALL QEMU FORK 2026-12-28: patch 0082 CI-BUILT + HOST-PROVEN, v3.0 APK <<<
+- CI run 52199280044 (branch ci-macos15intel, macos-15-intel, Xcode 16.0) SUCCESS.
+  Kernel 17,222,440 B SHA256 004b85325e8a3b00f9e5358ecce9052c04bc2f2dd373b946309ff9275034fc38.
+  Workflow fix commits: main 5fc7bd0, intel a9cfa10, macos26 3dcc9a4 (stub gum/xcodes,
+  preinstalled jq/cmake/ninja, timeout 240). Earlier run 52171412034 compiled 0082 then
+  died by concurrency cancel from duplicate dispatch - do not dispatch same branch twice.
+- Host QEMU -m 2G rd=vblkroot0 no ramdisk: SWEET VBLK slot 31 0xa003e00 v2 rw flush,
+  BSD root vblkroot0 major 1 minor 0, hfs mounted MarshallRoot b(1,0), /sbin/launchd
+  PID 1 userspace PC 0x1000004ac at 90s. Evidence ../v30/v30host90.png, ../ERROR-REPORT-V30.md.
+- v3.0 APK packaged (vc30, same signer, installs over v2.9), phone NOT VERIFIED.
+  Real iOS launchd/Home NOT booted; APFS errno 19. Next: real iOS root image on vblk.
+
 ### >>> MARSHALL QEMU FORK 2026-12-27: patch 0082 virtio-blk root (written, NOT CI-built) <<<
 - `xnu/patches/0082-sweet-virtio-blk-root-device.patch`: `bsd/dev/sweet_virtio_blk.c`
   (798 lines, mirrors 0028 UFS structure), `rd=vblkroot0` hook in IOKitBSDInit.cpp,
